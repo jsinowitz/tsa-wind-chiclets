@@ -1,7 +1,7 @@
 """Build the wind data: (1) Max Wind Magnitude = highest NDFD forecast gust in each 12z-12z period, days 1-7;
 (2) Current Gusts = latest hourly RTMA analysis (observation-based). Writes site/data.json + site/grids/*.json.
 Map lines (counties, states, CWA, interstates) are static: site/boundaries.json, built once by make_boundaries.py."""
-import json, os, sys, tempfile, datetime as dt
+import json, os, sys, tempfile, time, datetime as dt
 from pathlib import Path
 import numpy as np, pygrib, requests
 from scipy.spatial import cKDTree
@@ -22,12 +22,24 @@ def level(v):
         if v >= t["min"]: r = t
     return r["name"]
 
-def fetch(vp, name):
-    r = requests.get(f"{BASE}{vp}/ds.{name}.bin", timeout=180)
-    r.raise_for_status()
+def fetch(vp, name, tries=5):
+    """Download one NDFD file, retrying if the connection drops or the file is cut short (NWS rewrites these in place)."""
+    url = f"{BASE}{vp}/ds.{name}.bin"
     p = os.path.join(tempfile.gettempdir(), f"{vp}_{name}.bin")
-    open(p, "wb").write(r.content)
-    return p
+    for k in range(tries):
+        try:
+            with requests.get(url, stream=True, timeout=(30, 120)) as r:
+                r.raise_for_status()
+                want = int(r.headers.get("Content-Length") or 0)
+                data = b"".join(r.iter_content(1 << 20))
+            if want and len(data) != want:
+                raise IOError(f"short read: got {len(data)} of {want} bytes")
+            open(p, "wb").write(data)
+            return p
+        except Exception as ex:
+            print(f"  download problem ({k + 1}/{tries}) {url}: {ex}")
+            time.sleep(5 * (k + 1))
+    raise RuntimeError(f"could not download {url}")
 
 def setup(m):
     lats, lons = m.latlons()
