@@ -3,6 +3,8 @@ import json, os, sys, tempfile, datetime as dt
 from pathlib import Path
 import numpy as np, pygrib, requests
 from scipy.spatial import cKDTree
+from shapely.geometry import shape, box, mapping
+from shapely.ops import unary_union
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = "https://tgftp.nws.noaa.gov/SL.us008001/ST.opnl/DF.gr2/DC.ndfd/AR.conus/"
@@ -12,6 +14,35 @@ MPH = 2.23694  # NDFD speeds are m/s
 DAY = dt.timedelta(days=1)
 T = json.loads((ROOT / "config/thresholds.json").read_text())
 G = {}
+HDR = {"User-Agent": "tsa-wind-chiclets (github.com/jsinowitz/tsa-wind-chiclets)"}
+
+def rnd(o):
+    return [rnd(i) for i in o] if isinstance(o[0], (list, tuple)) else [round(x, 3) for x in o]
+
+def feat(g):
+    m = mapping(g.simplify(0.002))
+    return {"type": "Feature", "properties": {}, "geometry": {"type": m["type"], "coordinates": rnd(m["coordinates"])}}
+
+def boundaries():
+    """County lines + CWA outline + state lines from api.weather.gov. Non-fatal if it fails."""
+    view = box(LON0 - .3, LAT0 - .3, LON1 + .3, LAT1 + .3)
+    allc = []
+    for st in ("OK", "AR", "KS", "MO", "TX"):
+        r = requests.get("https://api.weather.gov/zones/county", params={"area": st, "include_geometry": "true"}, headers=HDR, timeout=180)
+        r.raise_for_status()
+        for f in r.json()["features"]:
+            if not f.get("geometry"): continue
+            g = shape(f["geometry"])
+            if g.intersects(view):
+                p = f["properties"]
+                allc.append((st, "TSA" in (p.get("cwa") or []), g))
+    tsa = [g for _, t, g in allc if t]
+    if not tsa: raise RuntimeError("no TSA counties found")
+    states = [unary_union([g for s, _, g in allc if s == st]) for st in sorted({s for s, _, _ in allc})]
+    out = {"counties": {"type": "FeatureCollection", "features": [feat(g) for g in tsa]},
+           "cwa": feat(unary_union(tsa)),
+           "states": {"type": "FeatureCollection", "features": [feat(g) for g in states]}}
+    (ROOT / "site/boundaries.json").write_text(json.dumps(out, separators=(",", ":")))
 
 def level(v):
     r = T[0]
@@ -81,7 +112,12 @@ for i in range(7):
 if sum(d["wind"] is not None and d["gust"] is not None for d in days) < 5:
     sys.exit("Too few valid days; keeping previous deployment")
 cities = json.loads((ROOT / "config/cities.json").read_text())
-out = {"updated": now.isoformat() + "Z", "thresholds": T, "cities": cities,
+colors = json.loads((ROOT / "config/colortable.json").read_text())
+out = {"updated": now.isoformat() + "Z", "thresholds": T, "colors": colors, "cities": cities,
        "grid": {"lat0": LAT0, "lon0": LON0, "d": STEP, "ny": G["shape"][0], "nx": G["shape"][1]}, "days": days}
 (ROOT / "site/data.json").write_text(json.dumps(out, separators=(",", ":")))
+try:
+    boundaries()
+except Exception as e:
+    print("WARNING: boundaries skipped:", e)
 print("ok", len(days), "days")
