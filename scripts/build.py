@@ -1,4 +1,5 @@
-"""Fetch NDFD 10-m wind/gust grids, compute 12z-12z daily max, write site/data.json.
+"""Build the wind data: (1) Max Wind Magnitude = highest NDFD forecast gust in each 12z-12z period, days 1-7;
+(2) Current Gusts = latest hourly RTMA analysis (observation-based). Writes site/data.json + site/grids/*.json.
 Map lines (counties, states, CWA, interstates) are static: site/boundaries.json, built once by make_boundaries.py."""
 import json, os, sys, tempfile, datetime as dt
 from pathlib import Path
@@ -41,6 +42,11 @@ def setup(m):
     c = 0.81  # ~cos(36N) so distances are roughly isotropic
     G["idx"] = cKDTree(np.c_[la.ravel(), lo.ravel() * c]).query(np.c_[tl.ravel(), tn.ravel() * c])[1]
     G["shape"] = tl.shape
+    G["full"] = m.values.shape
+
+def resample(m):
+    a = np.ma.filled(m.values, np.nan)[G["sl"]]
+    return a.ravel()[G["idx"]].reshape(G["shape"]).astype("float32")
 
 def read(path):
     out = {}
@@ -70,8 +76,40 @@ def period(spd, wdir, t0):
             "spd": np.nan_to_num(s, nan=-1).astype(int).ravel().tolist(),
             "dir": (np.nan_to_num(d, nan=-1).astype(int) % 360).ravel().tolist()}
 
-ws = {t: a * MPH for t, a in load("wspd").items()}
-wg = {t: a * MPH for t, a in load("wgust").items()}
+def load_rtma():
+    """Latest hourly RTMA analysis (gust + 10 m wind direction) on the same 2.5 km NDFD grid. None if unavailable."""
+    h0 = dt.datetime.utcnow().replace(minute=0, second=0, microsecond=0)
+    for back in range(0, 5):                      # newest hour first; fall back if it isn't posted yet
+        t = h0 - dt.timedelta(hours=back)
+        ymd, hh = t.strftime("%Y%m%d"), t.strftime("%H")
+        for url in (f"https://noaa-rtma-pds.s3.amazonaws.com/rtma2p5.{ymd}/rtma2p5.t{hh}z.2dvaranl_ndfd.grb2",
+                    f"https://nomads.ncep.noaa.gov/pub/data/nccf/com/rtma/prod/rtma2p5.{ymd}/rtma2p5.t{hh}z.2dvaranl_ndfd.grb2"):
+            try:
+                r = requests.get(url, timeout=240)
+                if r.status_code == 404: continue
+                r.raise_for_status()
+            except Exception as ex:
+                print("  RTMA fetch failed:", url, ex); continue
+            path = os.path.join(tempfile.gettempdir(), "rtma.grb2")
+            open(path, "wb").write(r.content)
+            gust = wdir = None
+            for m in pygrib.open(path):
+                nm = (m.name or "").lower()
+                if gust is None and ("gust" in nm or m.shortName == "gust"):
+                    if m.values.shape != G["full"]: raise RuntimeError("RTMA grid differs from NDFD grid")
+                    gust, valid = resample(m) * MPH, m.validDate
+                elif wdir is None and "wind direction" in nm:
+                    wdir = resample(m)
+            if gust is None or wdir is None:
+                print("  RTMA file missing gust or wind direction:", url); continue
+            print("RTMA valid", valid, "from", url)
+            s_ = np.rint(gust)
+            return {"valid": valid, "max": int(np.nanmax(s_)),
+                    "spd": np.nan_to_num(s_, nan=-1).astype(int).ravel().tolist(),
+                    "dir": (np.nan_to_num(np.rint(wdir), nan=-1).astype(int) % 360).ravel().tolist()}
+    return None
+
+wg = {t: a * MPH for t, a in load("wgust").items()}      # forecast gusts (NDFD), m/s -> mph
 wd = load("wdir")
 now = dt.datetime.utcnow()
 start = now.replace(hour=12, minute=0, second=0, microsecond=0)
@@ -79,25 +117,34 @@ if now.hour < 12: start -= DAY
 days = []
 for i in range(7):
     t0 = start + i * DAY
-    days.append({"start": t0.isoformat() + "Z", "wind": period(ws, wd, t0), "gust": period(wg, wd, t0)})
-if sum(d["wind"] is not None and d["gust"] is not None for d in days) < 5:
+    days.append({"start": t0.isoformat() + "Z", "max": period(wg, wd, t0)})
+if sum(d["max"] is not None for d in days) < 5:
     sys.exit("Too few valid days; keeping previous deployment")
 # Big per-day grids go in their own files so the map page only downloads the one day/variable being viewed
 (ROOT / "site/grids").mkdir(parents=True, exist_ok=True)
 summary = []
 for i, d in enumerate(days):
     row = {"start": d["start"]}
-    for v in ("wind", "gust"):
-        p = d[v]
-        if p is None:
-            row[v] = None
-            continue
-        row[v] = {"max": p["max"], "level": p["level"]}
-        (ROOT / f"site/grids/{v}_{i}.json").write_text(json.dumps({"spd": p["spd"], "dir": p["dir"]}, separators=(",", ":")))
+    p = d["max"]
+    if p is None:
+        row["max"] = None
+    else:
+        row["max"] = {"max": p["max"], "level": p["level"]}
+        (ROOT / f"site/grids/max_{i}.json").write_text(json.dumps({"spd": p["spd"], "dir": p["dir"]}, separators=(",", ":")))
     summary.append(row)
+current = None
+try:
+    c = load_rtma()
+    if c:
+        (ROOT / "site/grids/cur.json").write_text(json.dumps({"spd": c["spd"], "dir": c["dir"]}, separators=(",", ":")))
+        current = {"valid": c["valid"].isoformat() + "Z", "max": c["max"], "level": level(c["max"])}
+    else:
+        print("WARNING: no current-gust (RTMA) data found")
+except Exception as e:
+    print("WARNING: current gusts skipped:", e)
 cities = json.loads((ROOT / "config/cities.json").read_text())
 colors = json.loads((ROOT / "config/colortable.json").read_text())
 out = {"updated": now.isoformat() + "Z", "thresholds": T, "colors": colors, "cities": cities,
-       "grid": {"lat0": LAT0, "lon0": LON0, "d": STEP, "ny": G["shape"][0], "nx": G["shape"][1]}, "days": summary}
+       "grid": {"lat0": LAT0, "lon0": LON0, "d": STEP, "ny": G["shape"][0], "nx": G["shape"][1]}, "current": current, "days": summary}
 (ROOT / "site/data.json").write_text(json.dumps(out, separators=(",", ":")))
 print("ok", len(days), "days")
