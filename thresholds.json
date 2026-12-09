@@ -1,0 +1,7 @@
+[
+ {"name":"Nil","color":"Green","hex":"#2e9d4a","text":"#fff","min":0},
+ {"name":"Limited","color":"Yellow","hex":"#f2d70f","text":"#000","min":25},
+ {"name":"Elevated","color":"Red","hex":"#d62828","text":"#fff","min":40},
+ {"name":"Significant","color":"Purple","hex":"#7b2cbf","text":"#fff","min":59},
+ {"name":"Critical","color":"Deep Purple","hex":"#1a0033","text":"#fff","min":71}
+]

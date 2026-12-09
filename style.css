@@ -1,0 +1,17 @@
+body{font:15px system-ui,sans-serif;margin:0;color:#111}
+header{padding:10px 14px;background:#eef1f4;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+h1{font-size:18px;margin:0}small{color:#555}
+a.tab{padding:5px 12px;border-radius:5px;background:#fff;border:1px solid #bbb;text-decoration:none;color:#111}
+a.tab.on{background:#222;color:#fff}
+table.ch{border-collapse:separate;border-spacing:4px;margin:12px}
+.ch th{font-weight:600;font-size:13px}
+a.chic{display:block;min-width:92px;padding:8px 6px;text-align:center;border-radius:4px;text-decoration:none;font-weight:600;font-size:13px;border:2px solid transparent}
+a.chic.sel{border-color:#000;outline:2px solid #fff}
+a.chic span{display:block;font-weight:400;font-size:12px}
+#wrap{display:flex;height:calc(100vh - 150px);min-height:420px}
+#map{flex:1}#side{width:300px;overflow:auto;padding:10px;font-size:13px}
+#side table{width:100%;border-collapse:collapse}#side td{padding:3px 2px;border-bottom:1px solid #ddd}
+.dot{display:inline-block;width:12px;height:12px;border-radius:2px;margin-right:4px;vertical-align:middle}
+.px{image-rendering:pixelated}.barb{pointer-events:none;filter:drop-shadow(0 0 1.5px #fff)}
+#tip{position:fixed;display:none;background:#fff;border:1px solid #333;border-radius:4px;padding:4px 8px;font-size:13px;pointer-events:none;z-index:9999}
+@media(max-width:700px){#wrap{flex-direction:column;height:auto}#map{height:60vh}#side{width:auto}}
