@@ -3,7 +3,7 @@ import json, os, sys, tempfile, datetime as dt
 from pathlib import Path
 import numpy as np, pygrib, requests
 from scipy.spatial import cKDTree
-from shapely.geometry import shape, box, mapping
+from shapely.geometry import shape, box, mapping, LineString
 from shapely.ops import unary_union
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,6 +23,27 @@ def feat(g):
     m = mapping(g.simplify(0.002))
     return {"type": "Feature", "properties": {}, "geometry": {"type": m["type"], "coordinates": rnd(m["coordinates"])}}
 
+def interstates(view_bbox):
+    """Interstate highways from OpenStreetMap (Overpass). Returns a FeatureCollection or None."""
+    s, w, n, e = view_bbox
+    q = f'[out:json][timeout:90];way["highway"="motorway"]["ref"~"(^|;)I[ -][0-9]"]({s},{w},{n},{e});out geom qt;'
+    for url in ("https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"):
+        try:
+            r = requests.post(url, data={"data": q}, headers=HDR, timeout=120)
+            r.raise_for_status()
+            feats = []
+            for el in r.json().get("elements", []):
+                pts = [(p["lon"], p["lat"]) for p in el.get("geometry", [])]
+                if len(pts) < 2: continue
+                f = feat(LineString(pts))
+                f["properties"] = {"ref": el.get("tags", {}).get("ref", "")}
+                feats.append(f)
+            if feats:
+                return {"type": "FeatureCollection", "features": feats}
+        except Exception as ex:
+            print("interstates via", url, "failed:", ex)
+    return None
+
 def boundaries():
     """County lines + CWA outline + state lines from api.weather.gov. Non-fatal if it fails."""
     view = box(LON0 - .3, LAT0 - .3, LON1 + .3, LAT1 + .3)
@@ -39,9 +60,15 @@ def boundaries():
     tsa = [g for _, t, g in allc if t]
     if not tsa: raise RuntimeError("no TSA counties found")
     states = [unary_union([g for s, _, g in allc if s == st]) for st in sorted({s for s, _, _ in allc})]
-    out = {"counties": {"type": "FeatureCollection", "features": [feat(g) for g in tsa]},
+    out = {"counties": {"type": "FeatureCollection", "features": [feat(g) for _, _, g in allc]},
            "cwa": feat(unary_union(tsa)),
            "states": {"type": "FeatureCollection", "features": [feat(g) for g in states]}}
+    try:
+        ints = interstates((LAT0 - .3, LON0 - .3, LAT1 + .3, LON1 + .3))
+        if ints: out["interstates"] = ints
+        else: print("WARNING: no interstates found")
+    except Exception as ex:
+        print("WARNING: interstates skipped:", ex)
     (ROOT / "site/boundaries.json").write_text(json.dumps(out, separators=(",", ":")))
 
 def level(v):
