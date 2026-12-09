@@ -44,6 +44,24 @@ def setup(m):
     G["shape"] = tl.shape
     G["full"] = m.values.shape
 
+RK = {}   # RTMA grid -> our output grid (the RTMA "wexp" grid is larger than the NDFD grid, so it needs its own index)
+def rtma_index(m):
+    lats, lons = m.latlons()
+    lons = ((lons + 180) % 360) - 180
+    mk = (lats > LAT0 - .3) & (lats < LAT1 + .3) & (lons > LON0 - .3) & (lons < LON1 + .3)
+    ys, xs = np.where(mk)
+    RK["sl"] = (slice(ys.min(), ys.max() + 1), slice(xs.min(), xs.max() + 1))
+    la, lo = lats[RK["sl"]], lons[RK["sl"]]
+    tl, tn = np.meshgrid(G["lat"], G["lon"], indexing="ij")
+    c = 0.81
+    RK["idx"] = cKDTree(np.c_[la.ravel(), lo.ravel() * c]).query(np.c_[tl.ravel(), tn.ravel() * c])[1]
+    RK["full"] = m.values.shape
+
+def resample_rtma(m):
+    if "sl" not in RK or RK["full"] != m.values.shape: rtma_index(m)
+    a = np.ma.filled(m.values, np.nan)[RK["sl"]]
+    return a.ravel()[RK["idx"]].reshape(G["shape"]).astype("float32")
+
 def resample(m):
     a = np.ma.filled(m.values, np.nan)[G["sl"]]
     return a.ravel()[G["idx"]].reshape(G["shape"]).astype("float32")
@@ -84,8 +102,8 @@ def period(spd, wdir, t0, obs=None):
 def rtma_bytes(t):
     """Download only the GUST and WDIR messages of one hourly RTMA file (uses the .idx file); whole file as fallback."""
     ymd, hh = t.strftime("%Y%m%d"), t.strftime("%H")
-    for url in (f"https://noaa-rtma-pds.s3.amazonaws.com/rtma2p5.{ymd}/rtma2p5.t{hh}z.2dvaranl_ndfd.grb2",
-                f"https://nomads.ncep.noaa.gov/pub/data/nccf/com/rtma/prod/rtma2p5.{ymd}/rtma2p5.t{hh}z.2dvaranl_ndfd.grb2"):
+    for url in (f"https://noaa-rtma-pds.s3.amazonaws.com/rtma2p5.{ymd}/rtma2p5.t{hh}z.2dvaranl_ndfd.grb2_wexp",
+                f"https://nomads.ncep.noaa.gov/pub/data/nccf/com/rtma/prod/rtma2p5.{ymd}/rtma2p5.t{hh}z.2dvaranl_ndfd.grb2_wexp"):
         try:
             ir = requests.get(url + ".idx", timeout=60)
             if ir.status_code == 200:
@@ -106,7 +124,8 @@ def rtma_bytes(t):
             print("  RTMA range fetch failed:", url, ex)
         try:
             r = requests.get(url, timeout=240)
-            if r.status_code == 404: continue
+            if r.status_code == 404:
+                print("  404:", url); continue
             r.raise_for_status()
             return r.content
         except Exception as ex:
@@ -121,10 +140,9 @@ def rtma_parse(data):
     for m in pygrib.open(path):
         nm = (m.name or "").lower()
         if gust is None and ("gust" in nm or m.shortName == "gust"):
-            if m.values.shape != G["full"]: raise RuntimeError("RTMA grid differs from NDFD grid")
-            gust, valid = resample(m), m.validDate
+            gust, valid = resample_rtma(m), m.validDate
         elif wdir is None and "wind direction" in nm:
-            wdir = resample(m)
+            wdir = resample_rtma(m)
     os.remove(path)
     return (valid, gust, wdir) if gust is not None and wdir is not None else None
 
