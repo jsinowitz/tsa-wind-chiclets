@@ -202,7 +202,9 @@ else:
     print("WARNING: no current-gust (RTMA) data found")
 cities = json.loads((ROOT / "config/cities.json").read_text())
 colors = json.loads((ROOT / "config/colortable.json").read_text())
-out = {"updated": now.isoformat() + "Z", "thresholds": T, "colors": colors, "cities": cities,
+cur_path = ROOT / "config/colortable_cur.json"
+colors_cur = json.loads(cur_path.read_text()) if cur_path.exists() else None
+out = {"updated": now.isoformat() + "Z", "thresholds": T, "colors": colors, "colors_cur": colors_cur, "cities": cities,
        "grid": {"lat0": LAT0, "lon0": LON0, "d": STEP, "ny": G["shape"][0], "nx": G["shape"][1]}, "current": current, "obs_through": (max(obs).isoformat() + "Z") if obs else None, "days": summary}
 (ROOT / "site/data.json").write_text(json.dumps(out, separators=(",", ":")))
 print("ok", len(days), "days")
