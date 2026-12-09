@@ -1,0 +1,150 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Wind Map</title><link rel=stylesheet href=style.css>
+<link rel=stylesheet href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+#bar{height:14px;border:1px solid #666}#ticks{position:relative;height:16px;font-size:11px}#ticks span{position:absolute;transform:translateX(-50%)}
+</style>
+<header><h1>Wind Map</h1><a class=tab id=tw>Sustained</a><a class=tab id=tg>Gusts</a><a class=tab href=index.html>&larr; Outlook</a><small id=u></small></header>
+<table class=ch style="margin:2px 8px"><tr id=days></tr></table>
+<div id=wrap><div id=map></div><div id=side></div></div><div id=tip></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script src=app.js></script>
+<script>
+const q=new URLSearchParams(location.search),v=q.get('v')==='gust'?'gust':'wind',di=+q.get('d')||0,NAME=v==='gust'?'Gust':'Sustained';
+tw.href='map.html?v=wind&d='+di;tg.href='map.html?v=gust&d='+di;(v==='gust'?tg:tw).classList.add('on');
+// Map fill colors come from config/colortable.json (delivered in data.json as D.colors): [[mph,'#hex'],...]
+let STOPS,CM;
+const cmap=s=>{if(s<=CM[0][0])return CM[0][1];for(let i=1;i<CM.length;i++)if(s<=CM[i][0]){const[a,A]=CM[i-1],[b,B]=CM[i],t=(s-a)/(b-a);return A.map((x,j)=>Math.round(x+(B[j]-x)*t))}return CM[CM.length-1][1]};
+// Wind barb as an SVG path (shaft points north; rotated to the direction the wind comes from when drawn)
+const barbCache={};
+function barbPath(sp){const n0=Math.round(sp/5)*5;if(barbCache[n0])return barbCache[n0];
+ let n=n0,y=-26,p;
+ if(n<5){p=new Path2D('M3,0A3,3 0 1,0 -3,0A3,3 0 1,0 3,0');p.calm=true}
+ else{p='M0,0L0,-26';const F=Math.floor(n/50);n%=50;const f=Math.floor(n/10),h=(n%10)/5;
+  for(let i=0;i<F;i++){p+=`M0,${y}L10,${y+3}L0,${y+6}Z`;y+=8}
+  if(!F&&!f&&h)y+=4;
+  for(let i=0;i<f;i++){p+=`M0,${y}L10,${y-4}`;y+=4}
+  if(h)p+=`M0,${y}L5,${y-2}`;p=new Path2D(p)}
+ return barbCache[n0]=p}
+getData().then(async D=>{u.textContent=upd(D);
+ STOPS=D.colors||[[10,'#0b7a0b'],[25,'#ffe100'],[39,'#e8000b'],[58,'#e600e6'],[70,'#7a1fd6'],[100,'#ffffff']];
+ CM=STOPS.map(([n,h])=>[n,[1,3,5].map(i=>parseInt(h.slice(i,i+2),16))]);
+ const LO=STOPS[0][0],HI=STOPS[STOPS.length-1][0],pct=n=>(n-LO)/(HI-LO)*100;
+ let BD=null;try{BD=await (await fetch('boundaries.json',{cache:'no-store'})).json()}catch(e){}
+ let PL=[];try{PL=await (await fetch('places.json')).json()}catch(e){}
+ days.innerHTML=D.days.map((d,i)=>`<td>${chiclet(D,v,i,i===di,true)}<div style="text-align:center;font-size:11px">${dayLabel(d.start)}</div></td>`).join('');
+ const g=D.grid;if(!D.days[di][v]){side.textContent='No data for this day.';return}
+ const P=await (await fetch(`grids/${v}_${di}.json`,{cache:'no-store'})).json();
+ // map limited to the forecast area
+ const B=[[g.lat0,g.lon0],[g.lat0+(g.ny-1)*g.d,g.lon0+(g.nx-1)*g.d]];
+ const map=L.map('map',{maxBoundsViscosity:1,zoomSnap:.25,maxZoom:15,fadeAnimation:false,markerZoomAnimation:false,wheelDebounceTime:100,wheelPxPerZoomLevel:90,preferCanvas:true});
+ // Basemaps: calm shaded relief when zoomed out, USGS Topo (streets, towns) once zoomed in; optional OpenStreetMap streets
+ const USGS='https://basemap.nationalmap.gov/arcgis/rest/services/';
+ const relief=L.tileLayer(USGS+'USGSShadedReliefOnly/MapServer/tile/{z}/{y}/{x}',{maxNativeZoom:8,maxZoom:8});   // topo covers it from zoom 9, so don't load both
+ const topo=L.tileLayer(USGS+'USGSTopo/MapServer/tile/{z}/{y}/{x}',{minZoom:9,maxNativeZoom:15,maxZoom:15});
+ const osm=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxNativeZoom:19,maxZoom:15,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'});
+ const bases={'Terrain / USGS Topo':L.layerGroup([relief,topo]),'Streets (OpenStreetMap)':osm};
+ bases['Terrain / USGS Topo'].addTo(map);L.control.layers(bases,null,{position:'topright',collapsed:true}).addTo(map);
+ map.attributionControl.addAttribution('Base: USGS The National Map');
+ map.fitBounds(B);const Z0=map.getZoom();map.setMinZoom(Z0);map.setMaxZoom(15);map.setMaxBounds(L.latLngBounds(B).pad(.05));
+ // value at any point: bilinear between grid points so it varies smoothly as you zoom in
+ const cell=(r,c)=>(r<0||c<0||r>=g.ny||c>=g.nx)?-1:P.spd[r*g.nx+c];
+ const at=(la,lo)=>{const fr=(la-g.lat0)/g.d,fc=(lo-g.lon0)/g.d;
+  if(fr<-.5||fc<-.5||fr>g.ny-.5||fc>g.nx-.5)return null;
+  const kn=Math.min(g.ny-1,Math.max(0,Math.round(fr)))*g.nx+Math.min(g.nx-1,Math.max(0,Math.round(fc)));
+  let s=P.spd[kn];if(s<0)return null;
+  const r0=Math.floor(fr),c0=Math.floor(fc),A=cell(r0,c0),Bv=cell(r0,c0+1),C=cell(r0+1,c0),E=cell(r0+1,c0+1);
+  if(A>=0&&Bv>=0&&C>=0&&E>=0){const tr=fr-r0,tc=fc-c0;s=Math.round((A*(1-tc)+Bv*tc)*(1-tr)+(C*(1-tc)+E*tc)*tr)}
+  return{s,d:P.dir[kn],L:lvl(D.thresholds,s)}};
+ // Fill: drawn as map tiles straight from the grid, only for the tiles on screen (about 3-5 ms each).
+ // This replaces one huge stretched image, which got very slow to pan once zoomed in.
+ // Fill: drawn as map tiles straight from the grid, only for tiles on screen. Tiles are drawn at half size and
+ // stretched by the browser, which is plenty for a smooth field and 4x cheaper.
+ const T=128,SP=Int16Array.from(P.spd),LUT32=new Uint32Array(512),c0s=new Int32Array(T),tcs=new Float64Array(T);
+ for(let i=0;i<512;i++){const c=cmap(i/2);LUT32[i]=(170<<24)|(c[2]<<16)|(c[1]<<8)|c[0]}   // ABGR, little-endian
+ const drawTile=(cv,z,tx,ty)=>{
+  const ctx=cv.getContext('2d'),im=ctx.createImageData(T,T),px=new Uint32Array(im.data.buffer),n=Math.pow(2,z),nx=g.nx;
+  for(let i=0;i<T;i++){const fc=((tx+(i+.5)/T)/n*360-180-g.lon0)/g.d;
+   if(fc<-.5||fc>nx-.5){c0s[i]=-1;continue}
+   const c0=Math.min(nx-2,Math.max(0,Math.floor(fc)));c0s[i]=c0;tcs[i]=Math.min(1,Math.max(0,fc-c0))}
+  for(let j=0;j<T;j++){
+   const lat=Math.atan(Math.sinh(Math.PI*(1-2*(ty+(j+.5)/T)/n)))*180/Math.PI,fr=(lat-g.lat0)/g.d;
+   if(fr<-.5||fr>g.ny-.5)continue;
+   const r0=Math.min(g.ny-2,Math.max(0,Math.floor(fr))),tr=Math.min(1,Math.max(0,fr-r0)),o0=r0*nx,row=j*T;
+   for(let i=0;i<T;i++){const c0=c0s[i];if(c0<0)continue;const tc=tcs[i],k=o0+c0,
+     A=SP[k],Bv=SP[k+1],C=SP[k+nx],E=SP[k+nx+1];let v;
+    if(A>=0&&Bv>=0&&C>=0&&E>=0)v=(A+(Bv-A)*tc)*(1-tr)+(C+(E-C)*tc)*tr;
+    else{v=(tr<.5?(tc<.5?A:Bv):(tc<.5?C:E));if(v<0)continue}
+    px[row+i]=LUT32[Math.min(511,(v*2+.5)|0)]}}
+  ctx.putImageData(im,0,0)};
+ const Fill=L.GridLayer.extend({createTile(c){const cv=document.createElement('canvas');cv.width=cv.height=T;
+  cv.style.width=cv.style.height='256px';drawTile(cv,c.z,c.x,c.y);return cv}});
+ new Fill({zIndex:5,maxNativeZoom:15,maxZoom:15,keepBuffer:1,updateWhenZooming:false,updateInterval:250}).addTo(map);
+ // Optional speed test: add &bench=10 to the address to time drawing EVERY tile from the full view down to zoom 10
+ const benchPyramid=zmax=>{const sc=document.createElement('canvas');sc.width=sc.height=T;let N=0;const t0=performance.now();
+  const tl=(la,lo,z)=>[Math.floor((lo+180)/360*Math.pow(2,z)),Math.floor((1-Math.asinh(Math.tan(la*Math.PI/180))/Math.PI)/2*Math.pow(2,z))];
+  for(let z=Math.floor(Z0);z<=zmax;z++){const [x0,y1]=tl(B[0][0],B[0][1],z),[x1,y0]=tl(B[1][0],B[1][1],z);
+   for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++){drawTile(sc,z,x,y);N++}}
+  return `Speed test: ${N} tiles (zoom ${Math.floor(Z0)} to ${zmax}) drawn in ${((performance.now()-t0)/1000).toFixed(2)} s`};
+ // boundaries: one shared canvas renderer is much lighter than SVG when zooming
+ if(BD){const rend=L.canvas({padding:.3}),o=(c,w,op)=>({style:{color:c,weight:w,opacity:op,fill:false},interactive:false,renderer:rend,smoothFactor:1.5});
+  L.geoJSON(BD.counties,o('#000',.8,.7)).addTo(map);
+  L.geoJSON(BD.states,o('#000',1.8,1)).addTo(map);
+  if(BD.interstates)L.geoJSON(BD.interstates,o('#e00000',2.5,1)).addTo(map);
+  if(BD.cwa)L.geoJSON(BD.cwa,o('#000',4.5,1)).addTo(map)}
+ // Barbs and town labels share ONE canvas, redrawn after each pan/zoom (no per-barb page elements)
+ const BARB_PX=110;   // target spacing between barbs on screen; raise for fewer barbs, lower for more
+ const keyC=Object.entries(D.cities).map(([n,[la,lo]])=>({n:n.split(',')[0],la,lo,key:1,pop:1e9}));
+ const PAD=.25;
+ const Overlay=L.Layer.extend({
+  onAdd(m){const c=this._c=document.createElement('canvas');c.style.cssText='position:absolute;pointer-events:none;z-index:650';
+   m.getPane('markerPane').appendChild(c);m.on('moveend resize',this.redraw,this);m.on('zoomstart',this.hide,this);this.redraw()},
+  onRemove(m){this._c.remove();m.off('moveend resize',this.redraw,this);m.off('zoomstart',this.hide,this)},
+  hide(){this._c.style.visibility='hidden'},
+  redraw(){const m=this._map,c=this._c,sz=m.getSize(),dpr=window.devicePixelRatio||1,ox=sz.x*PAD,oy=sz.y*PAD,W=sz.x+2*ox,H=sz.y+2*oy;
+   c.width=W*dpr;c.height=H*dpr;c.style.width=W+'px';c.style.height=H+'px';
+   L.DomUtil.setPosition(c,m.containerPointToLayerPoint([-ox,-oy]));
+   const x=c.getContext('2d');x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,W,H);
+   const z=m.getZoom(),bb=m.getBounds().pad(PAD*2),xy=(la,lo)=>{const p=m.latLngToContainerPoint([la,lo]);return[p.x+ox,p.y+oy]};
+   // barbs: spacing in grid cells is a power of two chosen so they sit roughly BARB_PX apart on screen
+   const cellPx=g.d*256*Math.pow(2,z)/360,step=Math.max(1,Math.pow(2,Math.round(Math.log2(BARB_PX/cellPx))));
+   const rA=Math.ceil(Math.max(0,Math.ceil((bb.getSouth()-g.lat0)/g.d))/step)*step,rB=Math.min(g.ny-1,Math.floor((bb.getNorth()-g.lat0)/g.d));
+   const cA=Math.ceil(Math.max(0,Math.ceil((bb.getWest()-g.lon0)/g.d))/step)*step,cB=Math.min(g.nx-1,Math.floor((bb.getEast()-g.lon0)/g.d));
+   x.lineJoin='round';
+   for(let r=rA;r<=rB;r+=step)for(let cc=cA;cc<=cB;cc+=step){const k=r*g.nx+cc,sp=P.spd[k];if(sp<0)continue;
+    const[px,py]=xy(g.lat0+r*g.d,g.lon0+cc*g.d),path=barbPath(sp);
+    x.save();x.translate(px,py);x.rotate(P.dir[k]*Math.PI/180);
+    x.strokeStyle='rgba(255,255,255,.85)';x.lineWidth=3.6;x.stroke(path);
+    x.strokeStyle=x.fillStyle='#222';x.lineWidth=1.5;x.stroke(path);if(!path.calm)x.fill(path);x.restore()}
+   // labels: key cities always; towns only when zoomed in, biggest first, skipping any that would overlap
+   const dz=z-Z0,minPop=dz<1?Infinity:dz<1.5?10000:dz<2?4000:dz<2.5?2000:dz<3?1000:0,boxes=[];
+   const hit=b=>boxes.some(o=>b[0]<o[2]&&b[2]>o[0]&&b[1]<o[3]&&b[3]>o[1]);
+   const cands=keyC.concat(PL.filter(p=>p[3]>=minPop&&bb.contains([p[1],p[2]])&&!keyC.some(k=>Math.abs(k.la-p[1])<.06&&Math.abs(k.lo-p[2])<.06))
+    .sort((a,b)=>b[3]-a[3]).map(p=>({n:p[0],la:p[1],lo:p[2]})));
+   x.textAlign='center';x.textBaseline='middle';x.lineWidth=3;x.strokeStyle='#000';
+   for(const p of cands){const a=at(p.la,p.lo);if(!a)continue;
+    const[px,py]=xy(p.la,p.lo);if(px<0||py<0||px>W||py>H)continue;
+    x.font=p.key?'700 12px system-ui,sans-serif':'600 11px system-ui,sans-serif';
+    const w=Math.max(x.measureText(p.n).width,18)+6,bx=[px-w/2,py-14,px+w/2,py+14];
+    if(!p.key&&hit(bx))continue;boxes.push(bx);
+    x.fillStyle='#fff';x.strokeText(p.n,px,py-6);x.fillText(p.n,px,py-6);x.strokeText(String(a.s),px,py+7);x.fillText(String(a.s),px,py+7)}
+   c.style.visibility='visible'}
+ });
+ new Overlay().addTo(map);
+ // hover / tap
+ let lastE=null,raf=0;
+ const show=()=>{raf=0;const e=lastE;if(!e)return;const a=at(e.latlng.lat,e.latlng.lng);if(!a){tip.style.display='none';return}
+  tip.innerHTML=`${a.s} mph ${NAME}<br>Threat Level: ${a.L.name}`;tip.style.display='block';
+  tip.style.left=e.originalEvent.clientX+14+'px';tip.style.top=e.originalEvent.clientY+14+'px'};
+ map.on('mousemove click',e=>{lastE=e;if(!raf)raf=requestAnimationFrame(show)});
+ map.on('mouseout movestart zoomstart',()=>{lastE=null;tip.style.display='none'});
+ // side panel
+ let h=`<b>${dayLabel(D.days[di].start)} – ${NAME} max (12Z–12Z)</b><table>`;
+ for(const [n,[la,lo]] of Object.entries(D.cities)){const a=at(la,lo);
+  h+=a?`<tr><td>${n}</td><td>${a.s} mph ${compass(a.d)}</td><td><span class=dot style="background:${a.L.hex}"></span>${a.L.name}</td></tr>`:`<tr><td>${n}</td><td colspan=2>n/a</td></tr>`}
+ h+='</table>';
+ h+=`<p><b>Map colors (mph)</b><div id=bar style="background:linear-gradient(to right,${STOPS.map(([n,c])=>c+' '+pct(n)+'%').join(',')})"></div><div id=ticks>${[10,25,39,58,70,100].map(n=>`<span style="left:${pct(n)}%">${n}</span>`).join('')}</div></p>`;
+ h+='<p><b>Threat levels (boxes above, hover readout)</b><br>'+D.thresholds.map((t,i,A)=>`<span class=dot style="background:${t.hex}"></span>${t.name}: ${i===0?'&lt;'+A[1].min:i===A.length-1?'&gt;'+(t.min-1):t.min+'–'+(A[i+1].min-1)} mph`).join('<br>')+'</p>';
+ h+='<p><span style="display:inline-block;width:18px;border-top:3px solid #e00000;vertical-align:middle;margin-right:4px"></span>Interstates<br><span style="display:inline-block;width:18px;border-top:4px solid #000;vertical-align:middle;margin-right:4px"></span>Forecast area outline</p><p>Barbs are in mph.</p><p><small>Zoom in to see more towns and streets. Hover or tap anywhere for the value at that spot.</small></p>';
+ side.innerHTML=h+(q.get('bench')?'<p><small id=bench></small></p>':'');
+ if(q.get('bench')){setTimeout(()=>{document.getElementById('bench').textContent=benchPyramid(+q.get('bench')||10)},500)}});
+</script>
