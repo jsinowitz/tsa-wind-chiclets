@@ -92,7 +92,7 @@ getData().then(async D=>{u.textContent=upd(D);
   if(BD.interstates)L.geoJSON(BD.interstates,o('#e00000',2.5,1)).addTo(map);
   if(BD.cwa)L.geoJSON(BD.cwa,o('#000',4.5,1)).addTo(map)}
  // Barbs and town labels share ONE canvas, redrawn after each pan/zoom (no per-barb page elements)
- const BARB_PX=110;   // target spacing between barbs on screen; raise for fewer barbs, lower for more
+ const BARB_PX=145;   // target spacing between barbs on screen; raise for fewer barbs, lower for more
  const keyC=Object.entries(D.cities).map(([n,[la,lo]])=>({n:n.split(',')[0],la,lo,key:1,pop:1e9}));
  const PAD=.25;
  const Overlay=L.Layer.extend({
