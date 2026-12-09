@@ -8,7 +8,7 @@ from scipy.spatial import cKDTree
 ROOT = Path(__file__).resolve().parent.parent
 BASE = "https://tgftp.nws.noaa.gov/SL.us008001/ST.opnl/DF.gr2/DC.ndfd/AR.conus/"
 # Bounding box. TODO: swap for a true CWA polygon mask so the chiclet max is CWA-only.
-LAT0, LAT1, LON0, LON1, STEP = 33.5, 37.5, -97.5, -92.5, 0.05
+LAT0, LAT1, LON0, LON1, STEP = 33.5, 37.5, -97.5, -92.5, 0.02  # 0.02 deg is finer than the 2.5 km NDFD grid, so no native cell is skipped
 MPH = 2.23694  # NDFD speeds are m/s
 DAY = dt.timedelta(days=1)
 T = json.loads((ROOT / "config/thresholds.json").read_text())
@@ -82,9 +82,22 @@ for i in range(7):
     days.append({"start": t0.isoformat() + "Z", "wind": period(ws, wd, t0), "gust": period(wg, wd, t0)})
 if sum(d["wind"] is not None and d["gust"] is not None for d in days) < 5:
     sys.exit("Too few valid days; keeping previous deployment")
+# Big per-day grids go in their own files so the map page only downloads the one day/variable being viewed
+(ROOT / "site/grids").mkdir(parents=True, exist_ok=True)
+summary = []
+for i, d in enumerate(days):
+    row = {"start": d["start"]}
+    for v in ("wind", "gust"):
+        p = d[v]
+        if p is None:
+            row[v] = None
+            continue
+        row[v] = {"max": p["max"], "level": p["level"]}
+        (ROOT / f"site/grids/{v}_{i}.json").write_text(json.dumps({"spd": p["spd"], "dir": p["dir"]}, separators=(",", ":")))
+    summary.append(row)
 cities = json.loads((ROOT / "config/cities.json").read_text())
 colors = json.loads((ROOT / "config/colortable.json").read_text())
 out = {"updated": now.isoformat() + "Z", "thresholds": T, "colors": colors, "cities": cities,
-       "grid": {"lat0": LAT0, "lon0": LON0, "d": STEP, "ny": G["shape"][0], "nx": G["shape"][1]}, "days": days}
+       "grid": {"lat0": LAT0, "lon0": LON0, "d": STEP, "ny": G["shape"][0], "nx": G["shape"][1]}, "days": summary}
 (ROOT / "site/data.json").write_text(json.dumps(out, separators=(",", ":")))
 print("ok", len(days), "days")
