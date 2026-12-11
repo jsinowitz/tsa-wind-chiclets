@@ -5,8 +5,6 @@ import json, os, sys, tempfile, time, datetime as dt
 from pathlib import Path
 import numpy as np, pygrib, requests
 from scipy.spatial import cKDTree
-import datetime
-import datetime as dt
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = "https://tgftp.nws.noaa.gov/SL.us008001/ST.opnl/DF.gr2/DC.ndfd/AR.conus/"
@@ -163,7 +161,7 @@ def rtma_parse(data):
 
 wg = {t: a * MPH for t, a in load("wgust").items()}      # forecast gusts (NDFD), m/s -> mph
 wd = load("wdir")
-now = datetime.datetime.now(datetime.UTC)
+now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)   # naive UTC, to match the naive times from the GRIB files
 start = now.replace(hour=12, minute=0, second=0, microsecond=0)
 if now.hour < 12: start -= DAY
 
