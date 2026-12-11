@@ -182,6 +182,23 @@ try:
 except Exception as e:
     print("WARNING: RTMA observations skipped:", e)
 
+# --- DIAGNOSTIC (log only): compare RTMA vs the NDFD forecast grid at the cities, to see which one matches the office map
+try:
+    cl = dict(json.loads((ROOT / "config/cities.json").read_text())); cl["Miami"] = [36.875, -94.877]
+    kt_ = lambda a: a / MPH * 1.94384
+    print("NDFD gust steps:", min(wg).isoformat(), "->", max(wg).isoformat(), "(%d steps)" % len(wg))
+    tl_ = max(obs) if obs else None
+    print("%-18s %8s %8s %8s" % ("city", "RTMA kt", "RTMA-1h", "NDFD kt"))
+    for nm, (la_, lo_) in cl.items():
+        r_ = int(round((la_ - LAT0) / STEP)); k_ = int(round((lo_ - LON0) / STEP))
+        f = lambda a: ("%.0f" % kt_(a[r_, k_])) if a is not None and np.isfinite(a[r_, k_]) else "-"
+        rt = obs[tl_][0] if tl_ else None
+        rp = obs.get(tl_ - dt.timedelta(hours=1), (None,))[0] if tl_ else None
+        nd = nearest(wg, tl_) if tl_ else None
+        print("%-18s %8s %8s %8s" % (nm, f(rt), f(rp), f(nd)))
+except Exception as e:
+    print("diagnostic skipped:", e)
+
 days = []
 for i in range(7):
     t0 = start + i * DAY
