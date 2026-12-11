@@ -319,11 +319,97 @@ if obs:
     current = {"valid": tl.isoformat() + "Z", "max": mxk, "level": level(mxk * 1.15078), "units": "kts"}
 else:
     print("WARNING: no current-gust (RTMA) data found")
+# ---------------- Snow: forecast per 12z-12z day + 7-day total (NDFD 6-hour snowfall), and observed 24-hour snowfall ----------------
+snow_out = None
+def snow_factor(m):
+    u = str(getattr(m, "units", "m")).strip().lower()
+    return {"m": 39.3701, "mm": 1 / 25.4, "cm": 1 / 2.54, "in": 1.0, "inch": 1.0, "inches": 1.0}.get(u, 39.3701), u
+
+def read_snow(path):
+    out = []
+    for m in pygrib.open(path):
+        if "sl" not in G: setup(m)
+        f, u = snow_factor(m)
+        a = np.ma.filled(m.values, np.nan)[G["sl"]]
+        arr = np.nan_to_num(a.ravel()[G["idx"]].reshape(G["shape"]), nan=0.0).astype("float32") * f
+        try: end = dt.datetime.strptime(f"{m.validityDate:08d}{m.validityTime:04d}", "%Y%m%d%H%M")   # end of the accumulation interval
+        except Exception: end = m.validDate + dt.timedelta(hours=6)
+        out.append((end, arr, u))
+    return out
+
+def resample_any(m):
+    """Any grid -> our grid (nearest point); used for the observed-snow file, whose grid I could not check ahead of time."""
+    la, lo = m.latlons(); lo = ((lo + 180) % 360) - 180
+    mk = (la > LAT0 - .5) & (la < LAT1 + .5) & (lo > LON0 - .5) & (lo < LON1 + .5)
+    vals = np.ma.filled(m.values, np.nan)[mk]
+    tl, tn = np.meshgrid(G["lat"], G["lon"], indexing="ij")
+    idx = cKDTree(np.c_[la[mk], lo[mk] * 0.81]).query(np.c_[tl.ravel(), tn.ravel() * 0.81])[1]
+    return vals[idx].reshape(G["shape"]).astype("float32")
+
+def observed_snow():
+    """Latest 24-hour snowfall analysis (ends 12Z). Tries the NOHRSC snowfall analysis, then the NCEP URMA copy of it."""
+    t = now.replace(minute=0, second=0, microsecond=0)
+    last12 = t.replace(hour=12) if t.hour >= 14 else (t - DAY).replace(hour=12)
+    for end in (last12, last12 - DAY):
+        ymd, ym = end.strftime("%Y%m%d"), end.strftime("%Y%m")
+        for url in (f"https://www.nohrsc.noaa.gov/snowfall/data/{ym}/sfav2_CONUS_24h_{ymd}12_grid184.grb2",
+                    f"https://noaa-urma-pds.s3.amazonaws.com/pcpurma.{ymd}/snowfall_wexp.{ymd}12.24h.grb2",
+                    f"https://nomads.ncep.noaa.gov/pub/data/nccf/com/urma/prod/pcpurma.{ymd}/snowfall_wexp.{ymd}12.24h.grb2"):
+            try:
+                r = requests.get(url, headers=HDR, timeout=120)
+                if r.status_code != 200 or len(r.content) < 500:
+                    print("  snow obs", r.status_code, url); continue
+                fd, path = tempfile.mkstemp(suffix=".grb2"); os.close(fd); open(path, "wb").write(r.content)
+                m = next(iter(pygrib.open(path))); f, u = snow_factor(m)
+                print("  snow obs OK:", url, "| name:", m.name, "| units:", u, "| shape:", m.values.shape)
+                return end, np.nan_to_num(resample_any(m), nan=0.0) * f, url
+            except Exception as ex:
+                print("  snow obs failed:", url, type(ex).__name__, ex)
+    return None
+
+try:
+    sn = {}
+    for vp in ("VP.001-003", "VP.004-007"):
+        try:
+            for end, arr, u in read_snow(fetch(vp, "snow")): sn[end] = arr
+            print("snow", vp, "ok; units:", u)
+        except Exception as ex:
+            print("snow", vp, "skipped:", ex)
+    store = lambda name, a: (ROOT / f"site/grids/{name}.json").write_text(json.dumps({"v": np.clip(np.rint(a * 100), 0, 3000).astype(int).ravel().tolist()}, separators=(",", ":")))
+    if sn:
+        print("snow 6-hour blocks:", len(sn), "from", min(sn), "to", max(sn))
+        sdays = []
+        for i in range(7):
+            t0 = start + i * DAY
+            blk = [sn[e] for e in sn if t0 < e <= t0 + DAY]
+            if blk:
+                a = np.sum(blk, axis=0); store(f"sn24_{i}", a); sdays.append({"start": t0.isoformat() + "Z", "max": round(float(np.nanmax(a)), 2)})
+            else:
+                sdays.append({"start": t0.isoformat() + "Z", "max": None})
+        ends = [e for e in sn if start < e <= start + 7 * DAY]
+        tot = None
+        if ends:
+            a = np.sum([sn[e] for e in ends], axis=0); store("sn7", a)
+            tot = {"start": (min(ends) - dt.timedelta(hours=6)).isoformat() + "Z", "end": (start + 7 * DAY).isoformat() + "Z", "max": round(float(np.nanmax(a)), 2)}
+        ob = None
+        res = observed_snow()
+        if res:
+            end, a, url = res; store("snobs", a)
+            ob = {"start": (end - DAY).isoformat() + "Z", "end": end.isoformat() + "Z", "max": round(float(np.nanmax(a)), 2), "source": url}
+        else:
+            print("WARNING: no observed snowfall file found")
+        cp = ROOT / "config/colortable_snow.json"
+        snow_out = {"colors": json.loads(cp.read_text()) if cp.exists() else None, "days": sdays, "total": tot, "obs": ob}
+    else:
+        print("WARNING: no NDFD snow data")
+except Exception as ex:
+    print("snow section failed:", repr(ex))
 cities = json.loads((ROOT / "config/cities.json").read_text())
 colors = json.loads((ROOT / "config/colortable.json").read_text())
 cur_path = ROOT / "config/colortable_cur.json"
 colors_cur = json.loads(cur_path.read_text()) if cur_path.exists() else None
 out = {"updated": now.isoformat() + "Z", "thresholds": T, "colors": colors, "colors_cur": colors_cur, "cities": cities,
        "grid": {"lat0": LAT0, "lon0": LON0, "d": STEP, "ny": G["shape"][0], "nx": G["shape"][1]}, "current": current, "obs_through": (max(obs).isoformat() + "Z") if obs else None, "days": summary}
+out["snow"] = snow_out
 (ROOT / "site/data.json").write_text(json.dumps(out, separators=(",", ":")))
 print("ok", len(days), "days")
