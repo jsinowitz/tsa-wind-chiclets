@@ -1,18 +1,19 @@
 name: build
 on:
-  schedule: [{cron: "55 * * * *"}]
+  schedule: [{cron: "23,53 * * * *"}]
   workflow_dispatch:
 permissions: {contents: read, pages: write, id-token: write}
 concurrency: {group: pages, cancel-in-progress: true}
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install -r scripts/requirements.txt
-      - run: python scripts/build.py
+      - run: python scripts/build.py || (sleep 90 && python scripts/build.py)
       - uses: actions/upload-pages-artifact@v3
         with: {path: site}
   deploy:
