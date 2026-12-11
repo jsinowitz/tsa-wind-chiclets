@@ -244,6 +244,34 @@ def diagnostics():
         print("%-6s %6.2f %7.2f | %5.0f %5s %5s" % (sid, la, lo, v, f(r_), f(h_)))
     for nm, e in (("RTMA", er), ("HRRR", eh)):
         if e: print("%s minus obs: mean %+.1f kt, mean abs %.1f kt, n=%d" % (nm, np.mean(e), np.mean(np.abs(e)), len(e)))
+    # --- Synoptic Data (optional): needs the SYNOPTIC_TOKEN secret. Prints only per-network summaries (the Actions log of a public repo is public).
+    tok = os.environ.get("SYNOPTIC_TOKEN")
+    if not tok:
+        print("Synoptic: SYNOPTIC_TOKEN not set, skipped"); return
+    prm = {"token": tok, "bbox": f"{LON0},{LAT0},{LON1},{LAT1}", "vars": "wind_speed,wind_gust", "units": "speed|kts",
+           "start": (tl - dt.timedelta(minutes=30)).strftime("%Y%m%d%H%M"), "end": (tl + dt.timedelta(minutes=30)).strftime("%Y%m%d%H%M")}
+    if os.environ.get("SYNOPTIC_NETWORK"): prm["network"] = os.environ["SYNOPTIC_NETWORK"]   # comma-separated Synoptic network ids
+    try:
+        resp = requests.get("https://api.synopticdata.com/v2/stations/timeseries", params=prm, timeout=180)
+        j = resp.json()
+    except Exception as ex:
+        print("Synoptic request failed:", type(ex).__name__); return
+    print("Synoptic:", j.get("SUMMARY", {}).get("RESPONSE_MESSAGE"), "| http", resp.status_code)
+    nets = {}
+    for stn in j.get("STATION", []):
+        vals = []
+        for k, arr in (stn.get("OBSERVATIONS") or {}).items():
+            if k.startswith(("wind_speed_set", "wind_gust_set")) and isinstance(arr, list):
+                vals += [x for x in arr if isinstance(x, (int, float))]
+        if not vals: continue
+        try: r_, h_, n_ = pt(float(stn["LATITUDE"]), float(stn["LONGITUDE"]))
+        except Exception: continue
+        if r_ is None or not np.isfinite(r_): continue
+        nets.setdefault(str(stn.get("MNET_ID")), []).append((r_ - max(vals), h_ - max(vals) if h_ is not None else np.nan))
+    print("%-8s %4s %12s %12s   (model minus obs, kt)" % ("network", "n", "RTMA mean/MAE", "HRRR mean/MAE"))
+    for k, v in sorted(nets.items(), key=lambda kv: -len(kv[1])):
+        a = np.array(v)
+        print("%-8s %4d %6.1f/%-5.1f %6.1f/%-5.1f" % (k, len(a), np.nanmean(a[:, 0]), np.nanmean(np.abs(a[:, 0])), np.nanmean(a[:, 1]), np.nanmean(np.abs(a[:, 1]))))
 try:
     diagnostics()
 except Exception as e:
