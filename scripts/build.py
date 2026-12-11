@@ -253,10 +253,11 @@ def diagnostics():
     if os.environ.get("SYNOPTIC_NETWORK"): prm["network"] = os.environ["SYNOPTIC_NETWORK"]   # comma-separated Synoptic network ids
     try:
         resp = requests.get("https://api.synopticdata.com/v2/stations/timeseries", params=prm, timeout=180)
-        j = resp.json()
+        try: j = resp.json()
+        except Exception: j = {}
     except Exception as ex:
         print("Synoptic request failed:", type(ex).__name__); return
-    print("Synoptic:", j.get("SUMMARY", {}).get("RESPONSE_MESSAGE"), "| http", resp.status_code)
+    print("Synoptic: http", resp.status_code, "|", j.get("SUMMARY", {}).get("RESPONSE_MESSAGE") or resp.text[:300].replace(tok, "***"))
     nets = {}
     for stn in j.get("STATION", []):
         vals = []
