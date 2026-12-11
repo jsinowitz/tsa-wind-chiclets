@@ -1,0 +1,189 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Decision Support Page</title><link rel=stylesheet href=style.css>
+<link rel=stylesheet href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+a.chic.sel{border-color:#0050ff;outline:4px solid #0050ff;outline-offset:1px;transform:scale(1.1);position:relative;z-index:2;box-shadow:0 3px 10px rgba(0,0,0,.5)}
+.dl{text-align:center;font-size:11px;margin-top:5px;padding:2px 4px;border-radius:3px}.dl.on{background:#0050ff;color:#fff;font-weight:700}
+.banner{background:rgba(255,255,255,.96);border:2px solid #0050ff;border-radius:6px;padding:5px 10px;font:13px/1.35 system-ui,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.35);margin:0 0 22px 8px}
+#bar{height:14px;border:1px solid #666}#ticks{position:relative;height:16px;font-size:11px}#ticks span{position:absolute;transform:translateX(-50%)}
+</style>
+<header><h1>Decision Support Page</h1><a class=tab id=tw>Max Wind Magnitude</a><a class=tab id=tg>Today's Current Gusts</a><a class=tab id=ts>Snow</a><a class=tab href=index.html>&larr; Outlook</a><small id=u></small></header>
+<table class=ch style="margin:2px 8px"><tr id=days></tr></table>
+<div id=wrap><div id=map></div><div id=side></div></div><div id=tip></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script src=app.js></script>
+<script>
+const q=new URLSearchParams(location.search),VQ=q.get('v'),v=['max','cur','sn24','sn7','snobs'].includes(VQ)?VQ:'max',SNOW=v.slice(0,2)==='sn',dRaw=+q.get('d')||0,di=(v==='max'||v==='sn24')?dRaw:0,
+ NAME={max:'Max Wind Magnitude',cur:'Current Gust',sn24:'24-hr Snow Forecast',sn7:'7-Day Snow Forecast',snobs:'Observed 24-hr Snow'}[v],F=v==='cur'?1.15078:1,UNIT=SNOW?'in':v==='cur'?'kts':'mph',
+ fmt=s=>SNOW?(s/100).toFixed(v==='sn7'?1:2):s;   // snow grids hold hundredths of an inch   // current gusts are in knots; thresholds stay in mph (F converts)
+tw.href='map.html?v=max&d='+dRaw;tg.href='map.html?v=cur&d='+dRaw;ts.href='map.html?v=sn24&d='+dRaw;(SNOW?ts:v==='cur'?tg:tw).classList.add('on');
+// Map fill colors come from config/colortable.json (delivered in data.json as D.colors): [[mph,'#hex'],...]
+let STOPS,CM;
+const cmap=s=>{if(s<=CM[0][0])return CM[0][1];for(let i=1;i<CM.length;i++)if(s<=CM[i][0]){const[a,A]=CM[i-1],[b,B]=CM[i],t=(s-a)/(b-a);return A.map((x,j)=>Math.round(x+(B[j]-x)*t))}return CM[CM.length-1][1]};
+// Wind barb as an SVG path (shaft points north; rotated to the direction the wind comes from when drawn)
+const barbCache={};
+function barbPath(sp){const n0=Math.round(sp/5)*5;if(barbCache[n0])return barbCache[n0];
+ let n=n0,y=-26,p;
+ if(n<5){p=new Path2D('M3,0A3,3 0 1,0 -3,0A3,3 0 1,0 3,0');p.calm=true}
+ else{p='M0,0L0,-26';const F=Math.floor(n/50);n%=50;const f=Math.floor(n/10),h=(n%10)/5;
+  for(let i=0;i<F;i++){p+=`M0,${y}L10,${y+3}L0,${y+6}Z`;y+=8}
+  if(!F&&!f&&h)y+=4;
+  for(let i=0;i<f;i++){p+=`M0,${y}L10,${y-4}`;y+=4}
+  if(h)p+=`M0,${y}L5,${y-2}`;p=new Path2D(p)}
+ return barbCache[n0]=p}
+// Clip interstate lines to the area covered by the data (Liang-Barsky), box = [west,south,east,north]
+const clipSeg=(a,b,w,s,e,n)=>{let t0=0,t1=1;const dx=b[0]-a[0],dy=b[1]-a[1];
+ for(const[p,q]of[[-dx,a[0]-w],[dx,e-a[0]],[-dy,a[1]-s],[dy,n-a[1]]]){
+  if(p===0){if(q<0)return null}else{const r=q/p;if(p<0){if(r>t1)return null;if(r>t0)t0=r}else{if(r<t0)return null;if(r<t1)t1=r}}}
+ return[[a[0]+t0*dx,a[1]+t0*dy],[a[0]+t1*dx,a[1]+t1*dy]]};
+const clipLine=(pts,B)=>{const out=[];let cur=null;
+ for(let i=0;i<pts.length-1;i++){const sg=clipSeg(pts[i],pts[i+1],...B);if(!sg){cur=null;continue}
+  const last=cur&&cur[cur.length-1];
+  if(last&&Math.abs(last[0]-sg[0][0])<1e-9&&Math.abs(last[1]-sg[0][1])<1e-9)cur.push(sg[1]);else{cur=[sg[0],sg[1]];out.push(cur)}}
+ return out};
+const clipFC=(fc,B)=>({type:'FeatureCollection',features:fc.features.map(f=>{
+ const lines=f.geometry.type==='LineString'?[f.geometry.coordinates]:f.geometry.type==='MultiLineString'?f.geometry.coordinates:[];
+ const parts=lines.flatMap(l=>clipLine(l,B));return parts.length?{type:'Feature',properties:f.properties,geometry:{type:'MultiLineString',coordinates:parts}}:null}).filter(Boolean)});
+const showErr=e=>{const m='<p style="color:#b00020;font-size:13px"><b>Page error:</b> '+String(e&&e.stack||e).replace(/</g,'&lt;')+'</p>';try{document.getElementById('side').insertAdjacentHTML('afterbegin',m)}catch(x){}};
+window.addEventListener('error',ev=>showErr(ev.message+' ('+(ev.filename||'').split('/').pop()+':'+ev.lineno+')'));
+window.addEventListener('unhandledrejection',ev=>showErr(ev.reason));
+getData().then(async D=>{u.textContent=upd(D);
+ STOPS=D.colors||[[10,'#0b7a0b'],[25,'#ffe100'],[39,'#e8000b'],[58,'#e600e6'],[70,'#7a1fd6'],[100,'#ffffff']];
+ CM=STOPS.map(([n,h])=>[n,[1,3,5].map(i=>parseInt(h.slice(i,i+2),16))]);
+ const SK=v==='sn7'?'sn7':v==='snobs'?'obs':'sn24',SS=SNOW&&D.snow&&D.snow.colors?D.snow.colors[SK]:null;   // snow scales: config/colortable_snow.json -> D.snow.colors
+ if(SS)CM=SS.map(([n,h])=>[n,[1,3,5].map(i=>parseInt(h.slice(i,i+2),16))]);
+ // Current gusts use banded colors every 5 kts (config/colortable_cur.json -> D.colors_cur); Max Wind Magnitude uses the smooth scale above
+ const BANDHEX=D.colors_cur||[[0,'#003f03'],[5,'#628503'],[10,'#cbd003'],[15,'#dec707'],[20,'#b15e07'],[25,'#990512'],[30,'#99055d'],[35,'#9905a8'],[40,'#6a0184'],[45,'#3d0157'],[50,'#10012a']];
+ const BANDS=BANDHEX.map(([n,h])=>[n,[1,3,5].map(i=>parseInt(h.slice(i,i+2),16))]);
+ const bandRGB=k=>{let r=BANDS[0][1];for(const[n,c]of BANDS)if(k>n)r=c;return r};   // bands include their upper edge: 10 kts is still the 5-10 band, as on the office map
+ const LO=STOPS[0][0],HI=STOPS[STOPS.length-1][0],pct=n=>(n-LO)/(HI-LO)*100;
+ let BD=null;try{BD=await (await fetch('boundaries.json',{cache:'no-store'})).json()}catch(e){}
+ let PL=[];try{PL=await (await fetch('places.json')).json()}catch(e){}
+ if(!Array.isArray(PL)){console.warn('places.json is not a list of towns; towns disabled');PL=[]}
+ const dl=(t,on)=>`<div class="dl${on?' on':''}">${t}</div>`,S=D.snow;
+ days.innerHTML=SNOW?(S?S.days.map((d,i)=>`<td>${chicSn24(D,i,v==='sn24'&&i===di)}${dl(dayLabel(d.start),v==='sn24'&&i===di)}</td>`).join('')+`<td>${chicSn7(D,v==='sn7')}${dl('Total',v==='sn7')}</td><td>${chicSnObs(D,v==='snobs')}${dl('Observed',v==='snobs')}</td>`:'')
+  :`<td>${chicletCur(D,v==='cur')}${dl('Current',v==='cur')}</td>`+D.days.map((d,i)=>`<td>${chiclet(D,i,v==='max'&&i===di)}${dl(dayLabel(d.start),v==='max'&&i===di)}</td>`).join('');
+ const g=D.grid,have=SNOW?(S&&(v==='sn24'?S.days[di]&&S.days[di].max!=null:v==='sn7'?S.total:S.obs)):(v==='cur'?D.current:D.days[di].max);
+ if(!have){const msg=SNOW?'Snow data is not available for this view right now.':v==='cur'?'Current gust data is not available right now. Please check back soon.':'No data for this day.';document.getElementById('map').innerHTML='<p style="padding:24px;font-size:16px">'+msg+'</p>';return}
+ const P=await (await fetch({max:`grids/max_${di}.json`,cur:'grids/cur.json',sn24:`grids/sn24_${di}.json`,sn7:'grids/sn7.json',snobs:'grids/snobs.json'}[v],{cache:'no-store'})).json();
+ if(SNOW){P.spd=P.v;P.dir=[]}
+ // map limited to the forecast area
+ const B=[[g.lat0,g.lon0],[g.lat0+(g.ny-1)*g.d,g.lon0+(g.nx-1)*g.d]];
+ const map=L.map('map',{maxBoundsViscosity:1,zoomSnap:.25,maxZoom:15,fadeAnimation:false,markerZoomAnimation:false,wheelDebounceTime:100,wheelPxPerZoomLevel:90,preferCanvas:true});
+ // Basemaps: calm shaded relief when zoomed out, USGS Topo (streets, towns) once zoomed in; optional OpenStreetMap streets
+ const USGS='https://basemap.nationalmap.gov/arcgis/rest/services/';
+ const relief=L.tileLayer(USGS+'USGSShadedReliefOnly/MapServer/tile/{z}/{y}/{x}',{maxNativeZoom:8,maxZoom:8});   // topo covers it from zoom 9, so don't load both
+ const topo=L.tileLayer(USGS+'USGSTopo/MapServer/tile/{z}/{y}/{x}',{minZoom:9,maxNativeZoom:15,maxZoom:15});
+ const osm=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxNativeZoom:19,maxZoom:15,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'});
+ const bases={'Terrain / USGS Topo':L.layerGroup([relief,topo]),'Streets (OpenStreetMap)':osm};
+ bases['Terrain / USGS Topo'].addTo(map);L.control.layers(bases,null,{position:'topright',collapsed:true}).addTo(map);
+ map.attributionControl.setPrefix('<a href="https://leafletjs.com" target="_blank" rel="noopener">Leaflet</a>');map.attributionControl.addAttribution('Base: USGS The National Map');
+ map.fitBounds(B);const Z0=map.getZoom();map.setMinZoom(Z0);map.setMaxZoom(15);map.setMaxBounds(L.latLngBounds(B).pad(.05));
+ // value at any point = the grid cell under it (the same value that is drawn)
+ const snowL=s=>D.thresholds[s<10?0:s<=100?1:s<=400?2:s<=800?3:4];   // snow threat levels (hundredths of an inch)
+ const at=(la,lo)=>{const r=Math.round((la-g.lat0)/g.d),c=Math.round((lo-g.lon0)/g.d);
+  if(r<0||c<0||r>=g.ny||c>=g.nx)return null;const k=r*g.nx+c,s=P.spd[k];return s<0?null:{s,d:P.dir[k],L:SNOW?snowL(s):lvl(D.thresholds,s*F)}};
+ // Fill: drawn as map tiles straight from the grid, only for tiles on screen. Each grid cell is a flat block of
+ // color (no smoothing), like the office maps; zoomed in you see the individual cells.
+ const T=256,SP=Int16Array.from(P.spd),LUT32=new Uint32Array(SNOW?3001:512),c0s=new Int32Array(T);
+ for(let i=0;i<LUT32.length;i++){const c=SNOW?cmap(i/100):v==='cur'?bandRGB(i/2):cmap(i/2*F);LUT32[i]=(170<<24)|(c[2]<<16)|(c[1]<<8)|c[0]}   // ABGR, little-endian
+ const drawTile=(cv,z,tx,ty)=>{
+  const ctx=cv.getContext('2d'),im=ctx.createImageData(T,T),px=new Uint32Array(im.data.buffer),n=Math.pow(2,z),nx=g.nx;
+  for(let i=0;i<T;i++){const c=Math.round(((tx+(i+.5)/T)/n*360-180-g.lon0)/g.d);c0s[i]=(c<0||c>=nx)?-1:c}
+  for(let j=0;j<T;j++){
+   const lat=Math.atan(Math.sinh(Math.PI*(1-2*(ty+(j+.5)/T)/n)))*180/Math.PI,r=Math.round((lat-g.lat0)/g.d);
+   if(r<0||r>=g.ny)continue;
+   const o=r*nx,row=j*T;
+   for(let i=0;i<T;i++){const c=c0s[i];if(c<0)continue;const sp=SP[o+c];if(sp<0)continue;
+    px[row+i]=LUT32[SNOW?Math.min(3000,sp):Math.min(511,(sp*2+.5)|0)]}}
+  ctx.putImageData(im,0,0)};
+ const Fill=L.GridLayer.extend({createTile(c){const cv=document.createElement('canvas');cv.width=cv.height=T;
+  cv.style.width=cv.style.height='256px';cv.style.imageRendering='pixelated';drawTile(cv,c.z,c.x,c.y);return cv}});
+ new Fill({zIndex:5,maxNativeZoom:15,maxZoom:15,keepBuffer:1,updateWhenZooming:false,updateInterval:250}).addTo(map);
+ // Optional speed test: add &bench=10 to the address to time drawing EVERY tile from the full view down to zoom 10
+ const benchPyramid=zmax=>{const sc=document.createElement('canvas');sc.width=sc.height=T;let N=0;const t0=performance.now();
+  const tl=(la,lo,z)=>[Math.floor((lo+180)/360*Math.pow(2,z)),Math.floor((1-Math.asinh(Math.tan(la*Math.PI/180))/Math.PI)/2*Math.pow(2,z))];
+  for(let z=Math.floor(Z0);z<=zmax;z++){const [x0,y1]=tl(B[0][0],B[0][1],z),[x1,y0]=tl(B[1][0],B[1][1],z);
+   for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++){drawTile(sc,z,x,y);N++}}
+  return `Speed test: ${N} tiles (zoom ${Math.floor(Z0)} to ${zmax}) drawn in ${((performance.now()-t0)/1000).toFixed(2)} s`};
+ // boundaries: one shared canvas renderer is much lighter than SVG when zooming
+ if(BD){const rend=L.canvas({padding:.3}),o=(c,w,op)=>({style:{color:c,weight:w,opacity:op,fill:false},interactive:false,renderer:rend,smoothFactor:1.5});
+  L.geoJSON(BD.counties,o('#000',.8,.7)).addTo(map);
+  L.geoJSON(BD.states,o('#000',1.8,1)).addTo(map);
+  if(BD.interstates){const h2=g.d/2;L.geoJSON(clipFC(BD.interstates,[g.lon0-h2,g.lat0-h2,g.lon0+(g.nx-1)*g.d+h2,g.lat0+(g.ny-1)*g.d+h2]),o('#e00000',2.5,1)).addTo(map)}
+  if(BD.cwa)L.geoJSON(BD.cwa,o('#000',4.5,1)).addTo(map)}
+ // Barbs and town labels share ONE canvas, redrawn after each pan/zoom (no per-barb page elements)
+ const BARB_PX=130;   // target spacing between barbs on screen; raise for fewer barbs, lower for more
+ const keyC=Object.entries(D.cities).map(([n,[la,lo]])=>({n:n.split(',')[0],la,lo,key:1,pop:1e9}));
+ const PAD=.25;
+ const Overlay=L.Layer.extend({
+  onAdd(m){const c=this._c=document.createElement('canvas');c.style.cssText='position:absolute;pointer-events:none;z-index:650';
+   m.getPane('markerPane').appendChild(c);m.on('moveend resize',this.redraw,this);m.on('zoomstart',this.hide,this);this.redraw()},
+  onRemove(m){this._c.remove();m.off('moveend resize',this.redraw,this);m.off('zoomstart',this.hide,this)},
+  hide(){this._c.style.visibility='hidden'},
+  redraw(){const m=this._map,c=this._c,sz=m.getSize(),dpr=window.devicePixelRatio||1,ox=sz.x*PAD,oy=sz.y*PAD,W=sz.x+2*ox,H=sz.y+2*oy;
+   c.width=W*dpr;c.height=H*dpr;c.style.width=W+'px';c.style.height=H+'px';
+   L.DomUtil.setPosition(c,m.containerPointToLayerPoint([-ox,-oy]));
+   const x=c.getContext('2d');x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,W,H);
+   const z=m.getZoom(),bb=m.getBounds().pad(PAD*2),xy=(la,lo)=>{const p=m.latLngToContainerPoint([la,lo]);return[p.x+ox,p.y+oy]};
+   // barbs: spacing in grid cells is a power of two chosen so they sit roughly BARB_PX apart on screen
+   const cellPx=g.d*256*Math.pow(2,z)/360,step=Math.max(1,Math.pow(2,Math.round(Math.log2(BARB_PX/cellPx))));
+   const rA=Math.ceil(Math.max(0,Math.ceil((bb.getSouth()-g.lat0)/g.d))/step)*step,rB=Math.min(g.ny-1,Math.floor((bb.getNorth()-g.lat0)/g.d));
+   const cA=Math.ceil(Math.max(0,Math.ceil((bb.getWest()-g.lon0)/g.d))/step)*step,cB=Math.min(g.nx-1,Math.floor((bb.getEast()-g.lon0)/g.d));
+   x.lineJoin='round';
+   if(!SNOW)for(let r=rA;r<=rB;r+=step)for(let cc=cA;cc<=cB;cc+=step){const k=r*g.nx+cc,sp=P.spd[k];if(sp<0)continue;
+    const[px,py]=xy(g.lat0+r*g.d,g.lon0+cc*g.d),path=barbPath(sp);
+    x.save();x.translate(px,py);x.rotate(P.dir[k]*Math.PI/180);
+    x.strokeStyle='rgba(255,255,255,.85)';x.lineWidth=3.6;x.stroke(path);
+    x.strokeStyle=x.fillStyle='#222';x.lineWidth=1.5;x.stroke(path);if(!path.calm)x.fill(path);x.restore()}
+   // labels: key cities always; towns only when zoomed in, biggest first, skipping any that would overlap
+   const dz=z-Z0,minPop=dz<1?Infinity:dz<1.5?10000:dz<2?4000:dz<2.5?2000:dz<3?1000:0,boxes=[];
+   const hit=b=>boxes.some(o=>b[0]<o[2]&&b[2]>o[0]&&b[1]<o[3]&&b[3]>o[1]);
+   const cands=keyC.concat(PL.filter(p=>p[3]>=minPop&&bb.contains([p[1],p[2]])&&!keyC.some(k=>Math.abs(k.la-p[1])<.06&&Math.abs(k.lo-p[2])<.06))
+    .sort((a,b)=>b[3]-a[3]).map(p=>({n:p[0],la:p[1],lo:p[2]})));
+   x.textAlign='center';x.textBaseline='middle';x.lineWidth=3;x.strokeStyle='#000';
+   for(const p of cands){const a=at(p.la,p.lo);if(!a)continue;
+    const[px,py]=xy(p.la,p.lo);if(px<0||py<0||px>W||py>H)continue;
+    x.font=p.key?'700 12px system-ui,sans-serif':'600 11px system-ui,sans-serif';
+    const w=Math.max(x.measureText(p.n).width,18)+6,bx=[px-w/2,py-14,px+w/2,py+14];
+    if(!p.key&&hit(bx))continue;boxes.push(bx);
+    x.fillStyle='#fff';x.strokeText(p.n,px,py-6);x.fillText(p.n,px,py-6);x.strokeText(String(fmt(a.s)),px,py+7);x.fillText(String(fmt(a.s)),px,py+7)}
+   c.style.visibility='visible'}
+ });
+ new Overlay().addTo(map);
+ // hover / tap
+ let lastE=null,raf=0;
+ const show=()=>{raf=0;const e=lastE;if(!e)return;const a=at(e.latlng.lat,e.latlng.lng);if(!a){tip.style.display='none';return}
+  tip.innerHTML=`${fmt(a.s)} ${UNIT} ${NAME}<br>Threat Level: ${a.L.name}`;tip.style.display='block';
+  tip.style.left=e.originalEvent.clientX+14+'px';tip.style.top=e.originalEvent.clientY+14+'px'};
+ map.on('mousemove click',e=>{lastE=e;if(!raf)raf=requestAnimationFrame(show)});
+ map.on('mouseout movestart zoomstart',()=>{lastE=null;tip.style.display='none'});
+ // side panel + on-map banner (active day and valid time)
+ const hr=x=>new Date(x).toLocaleString('en-US',{weekday:'short',month:'numeric',day:'numeric',hour:'numeric',timeZone:'America/Chicago',timeZoneName:'short'}),
+  rng=(a,b)=>`Valid ${hr(a)} to ${hr(b)}`,end24=a=>new Date(new Date(a).getTime()+864e5).toISOString();
+ let title,valid,note='';
+ if(v==='max'){const t0=D.days[di].start;title=`Max Wind Magnitude &ndash; ${dayLabel(t0)}`;valid=rng(t0,end24(t0));if(di===0&&D.obs_through)note='Includes observed gusts through '+hourLabel(D.obs_through)+'.'}
+ else if(v==='cur'){title="Today's Current Gusts";valid='Valid '+hourLabel(D.current.valid)}
+ else if(v==='sn24'){const t0=S.days[di].start;title=`24-hr Snow Forecast &ndash; ${dayLabel(t0)}`;valid=rng(t0,end24(t0))}
+ else if(v==='sn7'){title='Snow Forecast Total';valid=rng(S.total.start,S.total.end);note='Published forecast grids carry snow through Day '+S.total.days+', so this total covers Days 1&ndash;'+S.total.days+'.'}
+ else{title='Observed Snow, last 24 hr';valid=rng(S.obs.start,S.obs.end);note='Latest 24-hour snowfall analysis. Its color scale is a stand-in (same as the 24-hr forecast).'}
+ const Ctl=L.control({position:'bottomleft'});Ctl.onAdd=()=>{const d=L.DomUtil.create('div','banner');d.innerHTML=`<b>${title}</b><br>${valid}`;return d};Ctl.addTo(map);
+ let h=`<b>${title}</b><br><small>${valid}</small>${note?'<br><small>'+note+'</small>':''}<table>`;
+ for(const [n,[la,lo]] of Object.entries(D.cities)){const a=at(la,lo);
+  h+=a?(SNOW?`<tr><td>${n}</td><td>${fmt(a.s)} in</td><td><span class=dot style="background:${a.L.hex}"></span>${a.L.name}</td></tr>`:`<tr><td>${n}</td><td>${a.s} ${UNIT} ${compass(a.d)}</td><td><span class=dot style="background:${a.L.hex}"></span>${a.L.name}</td></tr>`):`<tr><td>${n}</td><td colspan=2>n/a</td></tr>`}
+ h+='</table>';
+ if(SNOW){const MAXV=SS?SS[SS.length-1][0]:16,sp=x=>(v==='sn7'?x/MAXV:Math.sqrt(x/MAXV))*100,tk=v==='sn7'?[0,3,6,9,12,15,18]:[0.1,1,2,4,8,12,16];
+  const bg=SS?SS.map(([n,c])=>c+' '+Math.min(100,sp(n))+'%').join(','):'#009900,#ff0000';
+  h+=`<p><b>Map colors (in)</b><div id=bar style="background:linear-gradient(to right,${bg})"></div><div id=ticks>${tk.map(n=>`<span style="left:${sp(n)}%">${n}</span>`).join('')}</div></p>`;
+  const SR=['&lt;0.1','0.1–1.0','1.1–4.0','4.1–8.0','&gt;8.0'];
+  h+='<p><b>Threat levels</b><br>'+D.thresholds.map((t,i)=>`<span class=dot style="background:${t.hex}"></span>${t.name}: ${SR[i]} in`).join('<br>')+'</p>';
+  h+='<p><span style="display:inline-block;width:18px;border-top:3px solid #e00000;vertical-align:middle;margin-right:4px"></span>Interstates<br><span style="display:inline-block;width:18px;border-top:4px solid #000;vertical-align:middle;margin-right:4px"></span>Forecast area outline</p><p><small>Snowfall in inches. Zoom in to see more towns and streets. Hover or tap anywhere for the value at that spot.</small></p>'}
+ else{
+ const legBg=v==='cur'?BANDS.map(([n,c],i,A)=>{const hx=BANDHEX[i][1],u0=n/55*100,u1=(i<A.length-1?A[i+1][0]:55)/55*100;return`${hx} ${u0}% ${u1}%`}).join(','):STOPS.map(([n,c])=>c+' '+pct(n)+'%').join(',');
+ const legTk=v==='cur'?[0,5,10,15,20,25,30,35,40,45,50,55].map(n=>`<span style="left:${n/55*100}%">${n}</span>`).join(''):[10,25,39,58,70,100].map(n=>`<span style="left:${pct(n)}%">${Math.round(n/F)}</span>`).join('');
+ h+=`<p><b>Map colors (${UNIT})</b><div id=bar style="background:linear-gradient(to right,${legBg})"></div><div id=ticks>${legTk}</div></p>`;
+ const lo=t=>Math.ceil(t.min/F-1e-9);
+ h+='<p><b>Threat levels</b><br>'+D.thresholds.map((t,i,A)=>`<span class=dot style="background:${t.hex}"></span>${t.name}: ${i===0?'&lt;'+lo(A[1]):i===A.length-1?'&gt;'+(lo(t)-1):lo(t)+'–'+(lo(A[i+1])-1)} ${UNIT}`).join('<br>')+(v==='cur'?'<br><small>Same thresholds as the forecast, converted to knots.</small>':'')+'</p>';
+ h+='<p><span style="display:inline-block;width:18px;border-top:3px solid #e00000;vertical-align:middle;margin-right:4px"></span>Interstates<br><span style="display:inline-block;width:18px;border-top:4px solid #000;vertical-align:middle;margin-right:4px"></span>Forecast area outline</p><p>Barbs are in '+(v==='cur'?'knots':'mph')+'.</p><p><small>Zoom in to see more towns and streets. Hover or tap anywhere for the value at that spot.</small></p>'}
+ side.innerHTML=h+(q.get('bench')?'<p><small id=bench></small></p>':'');
+ if(q.get('bench')){setTimeout(()=>{document.getElementById('bench').textContent=benchPyramid(+q.get('bench')||10)},500)}});
+</script>
