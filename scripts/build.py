@@ -161,7 +161,7 @@ def rtma_parse(data):
 
 wg = {t: a * MPH for t, a in load("wgust").items()}      # forecast gusts (NDFD), m/s -> mph
 wd = load("wdir")
-now = dt.datetime.utcnow()
+now = datetime.datetime.now(datetime.UTC)
 start = now.replace(hour=12, minute=0, second=0, microsecond=0)
 if now.hour < 12: start -= DAY
 
