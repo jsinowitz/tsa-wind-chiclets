@@ -182,22 +182,72 @@ try:
 except Exception as e:
     print("WARNING: RTMA observations skipped:", e)
 
-# --- DIAGNOSTIC (log only): compare RTMA vs the NDFD forecast grid at the cities, to see which one matches the office map
+# --- DIAGNOSTIC (log only, never affects the site): compare RTMA, HRRR hour-0 and NDFD against station observations (IEM)
+def diagnostics():
+    import csv, io
+    KT = 1.94384
+    tl = max(obs); rt = obs[tl][0] / MPH * KT
+    pts = dict(json.loads((ROOT / "config/cities.json").read_text())); pts["Miami"] = [36.875, -94.877]
+    # --- HRRR analysis-hour gust (public AWS bucket); falls back to the previous cycle's 1-hour forecast
+    hr = hv = None; hlabel = "none"
+    for cyc, fh in ((tl, 0), (tl - dt.timedelta(hours=1), 1)):
+        url = f"https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{cyc:%Y%m%d}/conus/hrrr.t{cyc:%H}z.wrfsfcf{fh:02d}.grib2"
+        try:
+            ir = requests.get(url + ".idx", timeout=60)
+            if ir.status_code != 200: print("  HRRR idx", ir.status_code, url); continue
+            rows = [l.split(":") for l in ir.text.strip().splitlines()]
+            n = next(i for i, r_ in enumerate(rows) if len(r_) > 4 and r_[3] == "GUST" and r_[4] == "surface")
+            end = int(rows[n + 1][1]) - 1
+            blob = requests.get(url, headers={"Range": f"bytes={rows[n][1]}-{end}"}, timeout=120).content
+            fd, path = tempfile.mkstemp(suffix=".grb2"); os.close(fd); open(path, "wb").write(blob)
+            m = next(iter(pygrib.open(path))); la, lo = m.latlons()
+            sel = (la > 32) & (la < 39) & (lo > -100) & (lo < -90)
+            hv = np.ma.filled(m.values, np.nan)[sel] * KT
+            hr = cKDTree(np.c_[la[sel], lo[sel] * 0.81]); hlabel = f"HRRR t{cyc:%H}z f{fh:02d} (valid {m.validDate:%Y-%m-%d %HZ})"
+            break
+        except Exception as ex:
+            print("  HRRR failed:", url, ex)
+    print("RTMA valid:", tl, "| ", hlabel, "| NDFD steps start:", min(wg))
+    def pt(la, lo):
+        r_ = int(round((la - LAT0) / STEP)); k_ = int(round((lo - LON0) / STEP))
+        if not (0 <= r_ < G["shape"][0] and 0 <= k_ < G["shape"][1]): return None, None, None
+        h = hv[hr.query([la, lo * 0.81])[1]] if hr is not None else None
+        n_ = nearest(wg, tl)[r_, k_] / MPH * KT
+        return rt[r_, k_], h, n_
+    f = lambda v: "-" if v is None or not np.isfinite(v) else "%.0f" % v
+    print("%-18s %6s %6s %6s" % ("city (kt)", "RTMA", "HRRR", "NDFD1"))
+    for nm, (la, lo) in pts.items():
+        r_, h_, n_ = pt(la, lo); print("%-18s %6s %6s %6s" % (nm, f(r_), f(h_), f(n_)))
+    # --- Station observations: every ASOS/AWOS in the IEM state networks (the max of gust and sustained wind within +/-30 min of the RTMA hour)
+    q = [("network", n) for n in ("OK_ASOS", "AR_ASOS", "MO_ASOS", "KS_ASOS", "TX_ASOS")] + [("data", "sknt"), ("data", "gust"),
+         ("latlon", "yes"), ("format", "onlycomma"), ("tz", "UTC"),
+         ("sts", (tl - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%MZ")), ("ets", (tl + dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%MZ"))]
+    r = requests.get("https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py", params=q, headers=HDR, timeout=120)
+    print("IEM asos.py status", r.status_code, "bytes", len(r.content))
+    r.raise_for_status()
+    rows = [l for l in r.text.splitlines() if l and not l.startswith("#")]
+    st = {}
+    for d in csv.DictReader(rows):
+        try:
+            t_ = dt.datetime.strptime(d["valid"], "%Y-%m-%d %H:%M"); la, lo = float(d["lat"]), float(d["lon"])
+        except Exception: continue
+        if abs((t_ - tl).total_seconds()) > 1800 or not (LAT0 <= la <= LAT1 and LON0 <= lo <= LON1): continue
+        v = [float(d[k]) for k in ("gust", "sknt") if d.get(k) not in (None, "", "M")]
+        if v: st[d["station"]] = max(st.get(d["station"], (0, la, lo))[0], max(v)), la, lo
+    print("stations reporting in area: %d" % len(st))
+    print("%-6s %6s %6s | %5s %5s %5s" % ("stn", "lat", "lon", "OBS", "RTMA", "HRRR"))
+    er, eh = [], []
+    for sid, (v, la, lo) in sorted(st.items(), key=lambda kv: -kv[1][1]):
+        r_, h_, n_ = pt(la, lo)
+        if r_ is not None and np.isfinite(r_): er.append(r_ - v)
+        if h_ is not None and np.isfinite(h_): eh.append(h_ - v)
+        print("%-6s %6.2f %7.2f | %5.0f %5s %5s" % (sid, la, lo, v, f(r_), f(h_)))
+    for nm, e in (("RTMA", er), ("HRRR", eh)):
+        if e: print("%s minus obs: mean %+.1f kt, mean abs %.1f kt, n=%d" % (nm, np.mean(e), np.mean(np.abs(e)), len(e)))
 try:
-    cl = dict(json.loads((ROOT / "config/cities.json").read_text())); cl["Miami"] = [36.875, -94.877]
-    kt_ = lambda a: a / MPH * 1.94384
-    print("NDFD gust steps:", min(wg).isoformat(), "->", max(wg).isoformat(), "(%d steps)" % len(wg))
-    tl_ = max(obs) if obs else None
-    print("%-18s %8s %8s %8s" % ("city", "RTMA kt", "RTMA-1h", "NDFD kt"))
-    for nm, (la_, lo_) in cl.items():
-        r_ = int(round((la_ - LAT0) / STEP)); k_ = int(round((lo_ - LON0) / STEP))
-        f = lambda a: ("%.0f" % kt_(a[r_, k_])) if a is not None and np.isfinite(a[r_, k_]) else "-"
-        rt = obs[tl_][0] if tl_ else None
-        rp = obs.get(tl_ - dt.timedelta(hours=1), (None,))[0] if tl_ else None
-        nd = nearest(wg, tl_) if tl_ else None
-        print("%-18s %8s %8s %8s" % (nm, f(rt), f(rp), f(nd)))
+    diagnostics()
 except Exception as e:
-    print("diagnostic skipped:", e)
+    print("diagnostic skipped:", repr(e))
 
 days = []
 for i in range(7):
