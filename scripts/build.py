@@ -5,6 +5,8 @@ import json, os, sys, tempfile, time, datetime as dt
 from pathlib import Path
 import numpy as np, pygrib, requests
 from scipy.spatial import cKDTree
+import datetime
+import datetime as dt
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = "https://tgftp.nws.noaa.gov/SL.us008001/ST.opnl/DF.gr2/DC.ndfd/AR.conus/"
