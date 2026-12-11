@@ -11,6 +11,7 @@ BASE = "https://tgftp.nws.noaa.gov/SL.us008001/ST.opnl/DF.gr2/DC.ndfd/AR.conus/"
 # Bounding box. TODO: swap for a true CWA polygon mask so the chiclet max is CWA-only.
 LAT0, LAT1, LON0, LON1, STEP = 33.5, 37.5, -97.5, -92.5, 0.02  # 0.02 deg is finer than the 2.5 km NDFD grid, so no native cell is skipped
 MPH = 2.23694  # NDFD speeds are m/s
+CUR_SMOOTH = 1.5  # smoothing of the Current Gusts field, in grid cells (0 = none, 1 = light, 2-3 = heavy)
 DAY = dt.timedelta(days=1)
 T = json.loads((ROOT / "config/thresholds.json").read_text())
 G = {}
@@ -273,6 +274,11 @@ def diagnostics():
     for k, v in sorted(nets.items(), key=lambda kv: -len(kv[1])):
         a = np.array(v)
         print("%-8s %4d %6.1f/%-5.1f %6.1f/%-5.1f" % (k, len(a), np.nanmean(a[:, 0]), np.nanmean(np.abs(a[:, 0])), np.nanmean(a[:, 1]), np.nanmean(np.abs(a[:, 1]))))
+    try:   # network names, so the ids above can be read
+        nr = requests.get("https://api.synopticdata.com/v2/networks", params={"token": tok, "id": ",".join(k for k in nets if k != "None")}, timeout=60).json()
+        for n_ in nr.get("MNET", []): print("  network %s = %s (%s)" % (n_.get("ID"), n_.get("SHORTNAME"), n_.get("LONGNAME")))
+    except Exception as ex:
+        print("network names unavailable:", type(ex).__name__)
 try:
     diagnostics()
 except Exception as e:
@@ -300,7 +306,12 @@ for i, d in enumerate(days):
 current = None
 if obs:
     tl = max(obs); g, d_ = obs[tl]
-    kt = np.rint(g / MPH * 1.94384)
+    kt = g / MPH * 1.94384
+    if CUR_SMOOTH > 0:   # light smoothing (NaN-aware Gaussian, sigma in grid cells of 0.02 deg) so the field looks like the office map
+        from scipy.ndimage import gaussian_filter
+        ok = np.isfinite(kt); num = gaussian_filter(np.where(ok, kt, 0.0), CUR_SMOOTH); den = gaussian_filter(ok.astype(float), CUR_SMOOTH)
+        kt = np.where(ok & (den > 0.01), num / np.maximum(den, 1e-6), np.nan)
+    kt = np.rint(kt)
     mxk = int(np.nanmax(kt))
     (ROOT / "site/grids/cur.json").write_text(json.dumps({
         "spd": np.nan_to_num(kt, nan=-1).astype(int).ravel().tolist(),
