@@ -267,6 +267,57 @@ def observed_snow():
                 print("  snow obs failed:", url, type(ex).__name__, ex)
     return None
 
+def pick_asnow(rows, f):
+    """index of the NBM idx line for the plain (non-probability, non-percentile) 6-hour snowfall ending at forecast hour f, or None"""
+    for n, r_ in enumerate(rows):
+        if len(r_) > 5 and r_[3] == "ASNOW" and r_[4] == "surface" and r_[5].startswith(f"{f - 6}-{f} hour acc") and not any(x.strip() for x in r_[6:]):
+            return n
+    return None
+
+NBC = {}
+def resample_cached(m, c):
+    if c.get("shape") != m.values.shape:
+        la, lo = m.latlons(); lo = ((lo + 180) % 360) - 180
+        mk = (la > LAT0 - .5) & (la < LAT1 + .5) & (lo > LON0 - .5) & (lo < LON1 + .5)
+        tl, tn = np.meshgrid(G["lat"], G["lon"], indexing="ij")
+        c.update(mk=mk, shape=m.values.shape, idx=cKDTree(np.c_[la[mk], lo[mk] * 0.81]).query(np.c_[tl.ravel(), tn.ravel() * 0.81])[1])
+    return np.ma.filled(m.values, np.nan)[c["mk"]][c["idx"]].reshape(G["shape"]).astype("float32")
+
+def nbm_snow(t_lo, t_hi):
+    """6-hour snowfall (inches) from the National Blend of Models for intervals ending in (t_lo, t_hi]. Used for days 4-7, where the published forecast grids have no snow."""
+    H6 = dt.timedelta(hours=6)
+    c0 = (now - dt.timedelta(hours=3)).replace(minute=0, second=0, microsecond=0)
+    c0 -= dt.timedelta(hours=c0.hour % 6)          # the long-range runs are 00/06/12/18Z
+    ends = []; e = t_lo + H6
+    while e <= t_hi: ends.append(e); e += H6
+    for k in range(4):
+        cyc = c0 - k * H6
+        fh = {e: int((e - cyc).total_seconds() // 3600) for e in ends}
+        fh = {e: f for e, f in fh.items() if 6 <= f <= 264}
+        if not fh: continue
+        def url(f, host):
+            if host == 0: return f"https://noaa-nbm-grib2-pds.s3.amazonaws.com/blend.{cyc:%Y%m%d}/{cyc:%H}/core/blend.t{cyc:%H}z.core.f{f:03d}.co.grib2"
+            return f"https://nomads.ncep.noaa.gov/pub/data/nccf/com/blend/prod/blend.{cyc:%Y%m%d}/{cyc:%H}/core/blend.t{cyc:%H}z.core.f{f:03d}.co.grib2"
+        out = {}; fmax = max(fh.values())
+        host = next((h for h in (0, 1) if requests.get(url(fmax, h) + ".idx", headers=HDR, timeout=60).status_code == 200), None)
+        if host is None:
+            print("  NBM cycle", f"{cyc:%Y%m%d %HZ}", "not complete yet; trying an earlier one"); continue
+        for e, f in sorted(fh.items()):
+            try:
+                rows = [l.split(":") for l in requests.get(url(f, host) + ".idx", headers=HDR, timeout=60).text.strip().splitlines()]
+                n = pick_asnow(rows, f)
+                if n is None: print("  NBM f%03d: no 6-hour snowfall field" % f); continue
+                end = int(rows[n + 1][1]) - 1 if n + 1 < len(rows) else ""
+                blob = requests.get(url(f, host), headers={**HDR, "Range": f"bytes={rows[n][1]}-{end}"}, timeout=120).content
+                fd, path = tempfile.mkstemp(suffix=".grb2"); os.close(fd); open(path, "wb").write(blob)
+                m = next(iter(pygrib.open(path))); fac, u = snow_factor(m); os.remove(path)
+                out[e] = np.nan_to_num(resample_cached(m, NBC), nan=0.0) * fac
+            except Exception as ex:
+                print("  NBM f%03d failed:" % f, type(ex).__name__, ex)
+        print("NBM snow: cycle %s, %d of %d six-hour blocks" % (f"{cyc:%Y-%m-%d %HZ}", len(out), len(fh)))
+        if out: return out
+    return {}
+
 _cty = dict(json.loads((ROOT / "config/cities.json").read_text()))
 def show(label, a):
     """log: area max and the value at each city, in inches (to check units and compare with the office graphics)"""
@@ -281,6 +332,12 @@ try:
             print("snow", vp, "ok; units:", u)
         except Exception as ex:
             print("snow", vp, "skipped:", ex)
+    nbm_ends = set()
+    try:
+        for e, a in nbm_snow(start + 3 * DAY, start + 7 * DAY).items():
+            if e not in sn: sn[e] = a; nbm_ends.add(e)
+    except Exception as ex:
+        print("NBM snow skipped:", type(ex).__name__, ex)
     store = lambda name, a: (ROOT / f"site/grids/{name}.json").write_text(json.dumps({"v": np.clip(np.rint(a * 100), 0, 3000).astype(int).ravel().tolist()}, separators=(",", ":")))
     if sn:
         print("snow 6-hour blocks:", len(sn), "from", min(sn), "to", max(sn))
@@ -289,7 +346,8 @@ try:
             t0 = start + i * DAY
             blk = [sn[e] for e in sn if t0 < e <= t0 + DAY]
             if blk:
-                a = np.sum(blk, axis=0); store(f"sn24_{i}", a); show(f"day {i + 1}", a); sdays.append({"start": t0.isoformat() + "Z", "max": round(float(np.nanmax(a)), 2)})
+                a = np.sum(blk, axis=0); store(f"sn24_{i}", a); show(f"day {i + 1}", a); sdays.append({"start": t0.isoformat() + "Z", "max": round(float(np.nanmax(a)), 2),
+                           "src": "NBM" if any(e in nbm_ends for e in sn if t0 < e <= t0 + DAY) else "NDFD"})
             else:
                 sdays.append({"start": t0.isoformat() + "Z", "max": None})
         ends = [e for e in sn if start < e <= start + 7 * DAY]
@@ -297,7 +355,7 @@ try:
         if ends:
             a = np.sum([sn[e] for e in ends], axis=0); store("sn7", a)
             tot = {"start": (min(ends) - dt.timedelta(hours=6)).isoformat() + "Z", "end": max(ends).isoformat() + "Z", "max": round(float(np.nanmax(a)), 2),
-                   "days": sum(d["max"] is not None for d in sdays)}   # NDFD publishes snow for days 1-3 only
+                   "days": sum(d["max"] is not None for d in sdays), "nbm": bool(nbm_ends)}   # NDFD publishes snow for days 1-3 only; days 4-7 come from NBM
             show("TOTAL", a)
         ob = None
         res = observed_snow()
